@@ -4894,20 +4894,20 @@ async function loadAuthoritativeAccount(){
       await getLiveBridgeSessionToken();
 
     if(!token){
-      throw new Error(
-        "No Clerk session token available."
-      );
+      return {
+        missing:false,
+        account:null,
+        authRequired:true,
+        error:"No valid LiveBridge session token is available."
+      };
     }
 
     const response =
       await fetch(
-        LB_WORKER +
-        "/account",
+        LB_WORKER + "/account",
         {
           headers:{
-            "Authorization":
-              "Bearer " +
-              token
+            "Authorization":"Bearer " + token
           }
         }
       );
@@ -4916,10 +4916,8 @@ async function loadAuthoritativeAccount(){
       await response.json();
 
     if(
-      response.status ===
-        404 ||
-      data?.exists ===
-        false
+      response.status === 404 ||
+      data?.exists === false
     ){
       return {
         missing:true,
@@ -4932,10 +4930,20 @@ async function loadAuthoritativeAccount(){
       !data.success ||
       !data.account
     ){
-      throw new Error(
-        data.error ||
-        "Account lookup failed."
+      const authRequired =
+        response.status === 401 ||
+        (
+          response.status === 403 &&
+          !["ACCOUNT_NOT_ACTIVE","PLAN_UPGRADE_REQUIRED"].includes(data?.code) &&
+          /(?:clerk|session|token|authorization|unauthorized|expired|sign.?in)/i
+            .test(String(data?.error || data?.message || ""))
+        );
+
+      const error = new Error(
+        data.error || "Account lookup failed."
       );
+      error.authRequired = authRequired;
+      throw error;
     }
 
     window.liveBridgeServerAccount =
@@ -4948,8 +4956,7 @@ async function loadAuthoritativeAccount(){
 
     return {
       missing:false,
-      account:
-        data.account
+      account:data.account
     };
 
   }catch(error){
@@ -4962,9 +4969,8 @@ async function loadAuthoritativeAccount(){
     return {
       missing:false,
       account:null,
-      error:
-        error.message ||
-        "Unable to load LiveBridge account."
+      authRequired:error?.authRequired === true,
+      error:error.message || "Unable to load LiveBridge account."
     };
   }
 }
@@ -5034,6 +5040,16 @@ async function renderDashboard(
       "/plans/index.html"
     );
 
+    return;
+  }
+
+  if(result?.authRequired === true){
+    try{
+      await Clerk.signOut();
+    }catch(error){
+      console.warn("Could not clear expired LiveBridge session:",error);
+    }
+    showLogin();
     return;
   }
 
@@ -5376,13 +5392,15 @@ function showLogin(){
       window.location.search
     );
 
+  const requestedReturnTo =
+    params.get("returnTo");
+
   const returnTo =
-    params.get(
-      "returnTo"
-    ) ===
-    "/admin"
+    requestedReturnTo === "/admin"
       ? "/admin"
-      : "/account";
+      : requestedReturnTo === "/sunday/"
+        ? "/sunday/"
+        : "/account";
 
   setupPasswordLogin();
 
@@ -8208,6 +8226,14 @@ window.addEventListener(
       await renderDashboard(
         user
       );
+
+      if(
+        params.get("returnTo") === "/sunday/" &&
+        window.liveBridgeServerAccount
+      ){
+        window.location.replace("/sunday/");
+        return;
+      }
 
       setupNavigation();
 
