@@ -1637,12 +1637,13 @@ async function getBroadcasterSessionToken(forceFresh=false) {
 
 
 async function loadAuthoritativeLiveBridgeAccount() {
-
   const token =
-    await getBroadcasterSessionToken();
+    await getBroadcasterSessionToken(true);
 
   if (!token) {
-    return null;
+    const error = new Error("LiveBridge session is missing or expired.");
+    error.lbAuthRequired = true;
+    throw error;
   }
 
   const response =
@@ -1650,30 +1651,30 @@ async function loadAuthoritativeLiveBridgeAccount() {
       WORKER_URL + "/account",
       {
         headers: {
-          "Authorization":
-            "Bearer " + token
+          "Authorization": "Bearer " + token
         }
       }
     );
 
-  const data =
-    await response.json();
+  let data = {};
+  try {
+    data = await response.json();
+  } catch {}
 
   if (
     !response.ok ||
     !data.success ||
     !data.account
   ) {
-    throw new Error(
-      data.error ||
-      "Could not load LiveBridge account."
+    const error = new Error(
+      data.error || "Could not load LiveBridge account."
     );
+    error.lbAuthRequired = lbIsAuthError(response.status, data);
+    throw error;
   }
 
   return data.account;
 }
-
-
 
 
 async function loadBroadcasterRoomSelection(){
@@ -2239,6 +2240,24 @@ async function initializeLiveBridgeBroadcaster() {
         "Could not load authoritative LiveBridge account:",
         accountError
       );
+
+      if (accountError?.lbAuthRequired) {
+        window.location.replace(
+          "/account/?returnTo=" +
+          encodeURIComponent("/sunday/")
+        );
+        return;
+      }
+
+      throw accountError;
+    }
+
+    if (!serverAccount) {
+      window.location.replace(
+        "/account/?returnTo=" +
+        encodeURIComponent("/sunday/")
+      );
+      return;
     }
 
     liveBridgeBroadcasterEntitlements =
