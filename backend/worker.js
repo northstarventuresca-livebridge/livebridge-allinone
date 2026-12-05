@@ -1272,7 +1272,39 @@ rooms with an active broadcast or an armed schedule.
 */
 
 const BROADCAST_STALE_MS = 100000;
+const BROADCAST_OVERRUN_MS = 60 * 60 * 1000;
+function getBroadcastSilenceDeadline(organization, active) {
+  const minutes = Number(organization?.no_audio_timeout_minutes ?? 30);
+  const lastAudioAt = Number(active.last_meaningful_audio_at || 0);
+  return minutes > 0 && lastAudioAt > 0 ? lastAudioAt + minutes * 60000 : null;
+}
+
+
+async function getBroadcastAllowance(env, organization, active, now = Date.now()) {
+  if (!organization || await isGiftedMinistry(env, Number(organization.id))) {
+    return { remainingSeconds: null, cutoffAt: null };
+  }
+  const seconds = 60 * (
+    Number(organization.included_minutes || 0) +
+    Number(organization.bonus_minutes || 0) -
+    Number(organization.used_minutes || 0)
+  );
+  const allowanceEndsAt = Number(active.started_at) + seconds * 1000;
+  return {
+    remainingSeconds: Math.max(0, Math.ceil((allowanceEndsAt - now) / 1000)),
+    cutoffAt: allowanceEndsAt + BROADCAST_OVERRUN_MS
+  };
+}
+
 const SCHEDULE_START_GRACE_MS = 120000;
+
+async function getBroadcastOrganization(env, active, room) {
+  if (active.organization_id != null) {
+    return env.TRANSLATIONS_DB.prepare("SELECT * FROM organizations WHERE id = ?")
+      .bind(active.organization_id).first();
+  }
+  return getOrganizationForRoom(env, room);
+}
 
 async function getOrganizationForRoom(env, room) {
   const normalizedRoom = normalizeRoom(room);
@@ -1351,7 +1383,9 @@ async function ensureBroadcastSafetySchema(env) {
     `ALTER TABLE broadcast_sessions ADD COLUMN source_final_requests INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE broadcast_sessions ADD COLUMN listener_heartbeats INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE broadcast_sessions ADD COLUMN tts_requests INTEGER NOT NULL DEFAULT 0`,
-    `ALTER TABLE broadcast_sessions ADD COLUMN auto_end_reason TEXT`
+    `ALTER TABLE broadcast_sessions ADD COLUMN auto_end_reason TEXT`,
+    `ALTER TABLE active_broadcasts ADD COLUMN last_meaningful_audio_at INTEGER`,
+    `ALTER TABLE active_broadcasts ADD COLUMN organization_id INTEGER`
   ];
 
   for (const sql of alters) {
@@ -1450,7 +1484,7 @@ async function sendBroadcastAlertEmail(
     page_exit:
       "The broadcaster page closed or navigated away before End Broadcast was pressed.",
     time_limit:
-      "The account reached its available LiveBridge broadcast-time limit.",
+      "The one-hour grace period after the LiveBridge broadcast-time allowance ended.",
     broadcaster_disconnected:
       "LiveBridge stopped receiving broadcaster heartbeats. The browser, computer, or internet connection may have closed or failed.",
     scheduled_start_failed:
@@ -1513,6 +1547,36 @@ async function sendBroadcastAlertEmail(
   }
 }
 
+async function closeBroadcastLedger(env, broadcast, organization, reason, now, retainMs) {
+  const db = env.TRANSLATIONS_DB;
+  const usedMinutes = Math.max(1, Math.ceil(Math.max(0, now - Number(broadcast.started_at || now)) / 60000));
+  // D1 batch accrues minutes and closes the still-open ledger row atomically.
+  const changes = [];
+  if (organization) {
+    changes.push(db.prepare(`
+      UPDATE organizations
+      SET used_minutes = used_minutes + ?, updated_at = ?
+      WHERE id = ? AND EXISTS (
+        SELECT 1 FROM broadcast_sessions WHERE id = ? AND ended_at IS NULL
+      )
+    `).bind(usedMinutes, now, organization.id, broadcast.id));
+  }
+  changes.push(
+    db.prepare(`UPDATE listener_sessions
+      SET ended_at = COALESCE(ended_at, last_seen, ?), last_seen = COALESCE(last_seen, ?)
+      WHERE broadcast_id = ? AND EXISTS (
+        SELECT 1 FROM broadcast_sessions WHERE id = ? AND ended_at IS NULL
+      )`).bind(now, now, broadcast.id, broadcast.id),
+    db.prepare(`UPDATE broadcast_transcripts SET expires_at = ? WHERE broadcast_id = ?
+      AND EXISTS (SELECT 1 FROM broadcast_sessions WHERE id = ? AND ended_at IS NULL)`
+    ).bind(now + retainMs, broadcast.id, broadcast.id),
+    db.prepare(`UPDATE broadcast_sessions SET ended_at = ?, auto_end_reason = ?
+      WHERE id = ? AND ended_at IS NULL`
+    ).bind(now, reason === "manual" ? null : reason, broadcast.id)
+  );
+  const results = await db.batch(changes);
+  return Number(results.at(-1)?.meta?.changes || 0) > 0;
+}
 async function finalizeBroadcastForReason(
   env,
   room,
@@ -1526,7 +1590,7 @@ async function finalizeBroadcastForReason(
 
   const active =
     await env.TRANSLATIONS_DB.prepare(`
-      SELECT room, started_at, last_seen
+      SELECT room, started_at, last_seen, organization_id
       FROM active_broadcasts
       WHERE room = ?
       LIMIT 1
@@ -1558,90 +1622,17 @@ async function finalizeBroadcastForReason(
     .first();
 
   const organization =
-    await getOrganizationForRoom(
-      env,
-      normalizedRoom
-    );
+    await getBroadcastOrganization(env, active, normalizedRoom);
 
-  if (broadcast) {
-    await env.TRANSLATIONS_DB.prepare(`
-      UPDATE listener_sessions
-      SET
-        ended_at = COALESCE(ended_at, last_seen, ?),
-        last_seen = COALESCE(last_seen, ?)
-      WHERE broadcast_id = ?
-    `)
-    .bind(
-      now,
-      now,
-      broadcast.id
-    )
-    .run();
-
-    await env.TRANSLATIONS_DB.prepare(`
-      UPDATE broadcast_sessions
-      SET
-        ended_at = ?,
-        auto_end_reason = ?
-      WHERE id = ?
-        AND ended_at IS NULL
-    `)
-    .bind(
-      now,
-      reason,
-      broadcast.id
-    )
-    .run();
-
-    await env.TRANSLATIONS_DB.prepare(`
-      UPDATE broadcast_transcripts
-      SET expires_at = ?
-      WHERE broadcast_id = ?
-    `)
-    .bind(
-      now + (7 * 24 * 60 * 60 * 1000),
-      broadcast.id
-    )
-    .run();
-
-    if (organization) {
-      const durationMs =
-        Math.max(
-          0,
-          now - Number(broadcast.started_at || now)
-        );
-
-      const usedMinutes =
-        Math.max(
-          1,
-          Math.ceil(durationMs / 60000)
-        );
-
-      await env.TRANSLATIONS_DB.prepare(`
-        UPDATE organizations
-        SET
-          used_minutes = used_minutes + ?,
-          updated_at = ?
-        WHERE id = ?
-      `)
-      .bind(
-        usedMinutes,
-        now,
-        Number(organization.id)
-      )
-      .run();
-    }
-  }
-
+  const closed = broadcast ? await closeBroadcastLedger(
+    env, broadcast, organization, reason, now, 7 * 24 * 60 * 60 * 1000
+  ) : false;
   await env.TRANSLATIONS_DB.prepare(`
-    DELETE FROM active_broadcasts
-    WHERE room = ?
-  `)
-  .bind(normalizedRoom)
-  .run();
+    DELETE FROM active_broadcasts WHERE room = ? AND started_at = ?
+  `).bind(normalizedRoom, active.started_at).run();
 
   if (
-    organization &&
+    closed && organization &&
     [
       "time_limit",
       "broadcaster_disconnected",
@@ -8370,9 +8361,17 @@ var LiveBridgeRoom = class {
       url.pathname === "/watchdog-clear" &&
       request.method === "POST"
     ) {
-      await this.state.storage.delete(
-        "watchdog-room"
-      );
+      const roomForAlarm = await this.state.storage.get("watchdog-room");
+      if (roomForAlarm) {
+        const current = await this.env.TRANSLATIONS_DB.prepare(`
+          SELECT started_at FROM active_broadcasts WHERE room = ?
+        `).bind(roomForAlarm).first();
+        if (current) {
+          await this.updateEventDrivenAlarm();
+          return jsonResponse({ success: true, cleared: false });
+        }
+      }
+      await this.state.storage.delete("watchdog-room");
 
       await this.updateEventDrivenAlarm();
 
@@ -8580,9 +8579,10 @@ var LiveBridgeRoom = class {
     let nextAt = null;
 
     if (room) {
+      await ensureBroadcastSafetySchema(this.env);
       const active =
         await this.env.TRANSLATIONS_DB.prepare(`
-          SELECT started_at, last_seen
+          SELECT started_at, last_seen, last_meaningful_audio_at, organization_id
           FROM active_broadcasts
           WHERE room = ?
           LIMIT 1
@@ -8592,10 +8592,7 @@ var LiveBridgeRoom = class {
 
       if (active) {
         const organization =
-          await getOrganizationForRoom(
-            this.env,
-            room
-          );
+          await getBroadcastOrganization(this.env, active, room);
 
         const staleAt =
           Number(active.last_seen || Date.now()) +
@@ -8603,37 +8600,11 @@ var LiveBridgeRoom = class {
 
         nextAt = staleAt;
 
-        if (organization) {
-          const totalSecondsAvailable =
-            (await isGiftedMinistry(this.env, Number(organization.id)))
-              ? Infinity
-              : Math.max(
-              0,
-              (
-                Number(
-                  organization.included_minutes || 0
-                ) +
-                Number(
-                  organization.bonus_minutes || 0
-                ) -
-                Number(
-                  organization.used_minutes || 0
-                )
-              ) * 60
-            );
+        const { cutoffAt } = await getBroadcastAllowance(this.env, organization, active);
+        if (cutoffAt !== null) nextAt = Math.min(nextAt, cutoffAt);
+        const silenceAt = getBroadcastSilenceDeadline(organization, active);
+        if (silenceAt !== null) nextAt = Math.min(nextAt, silenceAt);
 
-          if (totalSecondsAvailable > 0) {
-            const limitAt =
-              Number(active.started_at || Date.now()) +
-              totalSecondsAvailable * 1000;
-
-            nextAt =
-              Math.min(
-                nextAt,
-                limitAt
-              );
-          }
-        }
       }
     }
 
@@ -8699,9 +8670,10 @@ var LiveBridgeRoom = class {
     const now = Date.now();
 
     if (room) {
+      await ensureBroadcastSafetySchema(this.env);
       const active =
         await this.env.TRANSLATIONS_DB.prepare(`
-          SELECT room, started_at, last_seen
+          SELECT room, started_at, last_seen, last_meaningful_audio_at, organization_id
           FROM active_broadcasts
           WHERE room = ?
           LIMIT 1
@@ -8711,55 +8683,16 @@ var LiveBridgeRoom = class {
 
       if (active) {
         const organization =
-          await getOrganizationForRoom(
-            this.env,
-            room
-          );
+          await getBroadcastOrganization(this.env, active, room);
 
         const stale =
           now -
           Number(active.last_seen || 0) >=
           BROADCAST_STALE_MS;
 
-        let timeExhausted = false;
-
-        if (organization) {
-          const totalSecondsAvailable =
-            (await isGiftedMinistry(this.env, Number(organization.id)))
-              ? Infinity
-              : Math.max(
-              0,
-              (
-                Number(
-                  organization.included_minutes || 0
-                ) +
-                Number(
-                  organization.bonus_minutes || 0
-                ) -
-                Number(
-                  organization.used_minutes || 0
-                )
-              ) * 60
-            );
-
-          const elapsedSeconds =
-            Math.max(
-              0,
-              Math.floor(
-                (
-                  now -
-                  Number(
-                    active.started_at || now
-                  )
-                ) / 1000
-              )
-            );
-
-          timeExhausted =
-            totalSecondsAvailable <= 0 ||
-            elapsedSeconds >=
-              totalSecondsAvailable;
-        }
+        const { cutoffAt } = await getBroadcastAllowance(this.env, organization, active, now);
+        const timeExhausted = cutoffAt !== null && now >= cutoffAt;
+        const silenceAt = getBroadcastSilenceDeadline(organization, active);
 
         if (timeExhausted) {
           await finalizeBroadcastForReason(
@@ -8767,6 +8700,8 @@ var LiveBridgeRoom = class {
             room,
             "time_limit"
           );
+        } else if (silenceAt !== null && now >= silenceAt) {
+          await finalizeBroadcastForReason(this.env, room, "no_audio");
         } else if (stale) {
           await finalizeBroadcastForReason(
             this.env,
@@ -23231,11 +23166,19 @@ return jsonResponse({
           );
         }
 
-        await getOwnedBroadcastOrganization(
-          env,
-          auth.clerkUserId,
-          room
-        );
+        const { organization } = await getOwnedBroadcastOrganization(env, auth.clerkUserId, room);
+        const active = await getActiveBroadcast(env, room);
+        if (!active) return jsonResponse({
+          success: false, code: "BROADCAST_NOT_ACTIVE", error: "This broadcast is no longer active."
+        }, 409);
+        const now = Date.now();
+        const { cutoffAt } = await getBroadcastAllowance(env, organization, active, now);
+        if (cutoffAt !== null && now >= cutoffAt) {
+          await finalizeBroadcastForReason(env, room, "time_limit");
+          return jsonResponse({
+            success: false, code: "BROADCAST_TIME_EXHAUSTED", error: "The one-hour grace period has ended."
+          }, 409);
+        }
 
         const safetyIdentifier =
           (
@@ -23263,7 +23206,7 @@ return jsonResponse({
               body: JSON.stringify({
                 expires_after: {
                   anchor: "created_at",
-                  seconds: 600
+                  seconds: cutoffAt === null ? 600 : Math.max(1, Math.min(600, Math.ceil((cutoffAt - now) / 1000)))
                 },
 
                 session: {
@@ -24069,14 +24012,15 @@ const now =
             409
           );
         }
+        await ensureAnalyticsTables(env);
+        await ensureBroadcastSafetySchema(env);
         await env.TRANSLATIONS_DB.prepare(
           `
           INSERT INTO active_broadcasts
-          (room, started_at, last_seen)
-          VALUES (?, ?, ?)
+          (room, started_at, last_seen, organization_id)
+          VALUES (?, ?, ?, ?)
           `
-        ).bind(room, now, now).run();
-        await ensureAnalyticsTables(env);
+        ).bind(room, now, now, organization?.id ?? null).run();
         const broadcastId = crypto.randomUUID();
         await env.TRANSLATIONS_DB.prepare(`
           INSERT INTO broadcast_sessions
@@ -24126,7 +24070,9 @@ const now =
           room,
           broadcastId,
           remainingMinutes: ministryGift ? null : startRemainingMinutes,
-          unlimited: ministryGift
+          unlimited: ministryGift,
+          cutoffAt: ministryGift ? null : now + startRemainingMinutes * 60000 + BROADCAST_OVERRUN_MS,
+          serverNow: now
         });
       } catch (error) {
 
@@ -24216,20 +24162,22 @@ const now =
             body.room
           );
 
-        await getOwnedBroadcastOrganization(
+        const owned = await getOwnedBroadcastOrganization(
           env,
           auth.clerkUserId,
           room
         );
 
-        const now =
-          Date.now();
+        const now = Date.now();
+        await ensureBroadcastSafetySchema(env);
 
         const active =
           await env.TRANSLATIONS_DB.prepare(`
             SELECT
               room,
-              started_at
+              started_at,
+              last_meaningful_audio_at,
+              organization_id
             FROM active_broadcasts
             WHERE room = ?
             LIMIT 1
@@ -24258,104 +24206,38 @@ const now =
         );
 
 
-        const organization =
-          await env.TRANSLATIONS_DB.prepare(`
-            SELECT
-              id,
-              account_status,
-              included_minutes,
-              used_minutes,
-              bonus_minutes
-            FROM organizations
-            WHERE clerk_user_id = ?
-            LIMIT 1
-          `)
-          .bind(
-            auth.clerkUserId
-          )
-          .first();
+        const organization = owned.organization;
+        if (active.organization_id != null && Number(active.organization_id) !== Number(organization.id)) {
+          return jsonResponse({ success: false, code: "BROADCAST_NOT_AUTHORIZED", error: "Broadcast ownership changed." }, 403);
+        }
+        const { remainingSeconds, cutoffAt } = await getBroadcastAllowance(env, organization, active, now);
+        if (cutoffAt !== null && now >= cutoffAt) {
+          await finalizeBroadcastForReason(env, room, "time_limit");
+          return jsonResponse({
+            success: false,
+            code: "BROADCAST_TIME_EXHAUSTED",
+            error: "The one-hour LiveBridge grace period has ended.",
+            remainingSeconds: 0,
+            cutoffAt
+          }, 409);
+        }
 
+        const hasAudioAge = typeof body.audioIdleMs === "number" && Number.isFinite(body.audioIdleMs) && body.audioIdleMs >= 0;
+        if (hasAudioAge) {
+          active.last_meaningful_audio_at = Math.max(Number(active.started_at), now - body.audioIdleMs);
+        }
+        const silenceAt = getBroadcastSilenceDeadline(organization, active);
+        if (silenceAt !== null && now >= silenceAt) {
+          await finalizeBroadcastForReason(env, room, "no_audio");
+          return jsonResponse({ success: false, code: "BROADCAST_NO_AUDIO", error: "Broadcast ended because no meaningful audio was detected." }, 409);
+        }
 
-        if (organization) {
-
-          const accountStatus =
-            String(
-              organization.account_status ||
-              ""
-            ).toLowerCase();
-
-
-          if (
-            accountStatus !== "active"
-          ) {
-
-            return jsonResponse(
-              {
-                success: false,
-                code:
-                  "ACCOUNT_NOT_ACTIVE",
-                error:
-                  "This LiveBridge account is no longer active."
-              },
-              403
-            );
-          }
-
-
-          const totalSecondsAvailable =
-            (await isGiftedMinistry(env, Number(organization.id)))
-              ? Infinity
-              : Math.max(
-              0,
-              (
-                Number(
-                  organization.included_minutes ||
-                  0
-                ) +
-                Number(
-                  organization.bonus_minutes ||
-                  0
-                ) -
-                Number(
-                  organization.used_minutes ||
-                  0
-                )
-              ) * 60
-            );
-
-
-          const elapsedSeconds =
-            Math.max(
-              0,
-              Math.floor(
-                (
-                  now -
-                  Number(
-                    active.started_at ||
-                    now
-                  )
-                ) / 1000
-              )
-            );
-
-
-          const remainingSeconds =
-            Math.max(
-              0,
-              totalSecondsAvailable -
-              elapsedSeconds
-            );
-
-
-          await env.TRANSLATIONS_DB.prepare(`
-            UPDATE active_broadcasts
-            SET last_seen = ?
-            WHERE room = ?
-          `)
-          .bind(
-            now,
-            room
-          )
+        await env.TRANSLATIONS_DB.prepare(`
+          UPDATE active_broadcasts
+          SET last_seen = ?, last_meaningful_audio_at = ?, organization_id = COALESCE(organization_id, ?)
+          WHERE room = ? AND started_at = ?
+        `)
+          .bind(now, active.last_meaningful_audio_at ?? null, organization.id, room, active.started_at)
           .run();
 
           const watchdogId =
@@ -24385,69 +24267,14 @@ const now =
           );
 
 
-          return jsonResponse({
-            success: true,
-
-            remainingSeconds,
-
-            remainingMinutes:
-              Math.ceil(
-                remainingSeconds /
-                60
-              ),
-
-            allowanceExhausted:
-              remainingSeconds <= 0
-          });
-        }
-
-
-        await env.TRANSLATIONS_DB.prepare(`
-          UPDATE active_broadcasts
-          SET last_seen = ?
-          WHERE room = ?
-        `)
-        .bind(
-          now,
-          room
-        )
-        .run();
-
-        const watchdogId =
-          env.LIVEBRIDGE_ROOMS.idFromName(
-            room
-          );
-
-        const watchdogStub =
-          env.LIVEBRIDGE_ROOMS.get(
-            watchdogId
-          );
-
-        await watchdogStub.fetch(
-          new Request(
-            "https://livebridge.internal/watchdog-arm",
-            {
-              method: "POST",
-              headers: {
-                "Content-Type":
-                  "application/json"
-              },
-              body: JSON.stringify({
-                room
-              })
-            }
-          )
-        );
-
-
         return jsonResponse({
           success: true,
-          remainingSeconds:
-            null,
-          remainingMinutes:
-            null
+          remainingSeconds,
+          remainingMinutes: remainingSeconds === null ? null : Math.ceil(remainingSeconds / 60),
+          allowanceExhausted: remainingSeconds === 0,
+          cutoffAt,
+          serverNow: now
         });
-
 
       } catch (error) {
 
@@ -24506,84 +24333,25 @@ const now =
 
         const now =
           Date.now();
-        const broadcast = await getActiveBroadcast(env, room);
-        if (broadcast) {
-          await env.TRANSLATIONS_DB.prepare(`
-            UPDATE listener_sessions
-            SET
-              ended_at = COALESCE(ended_at, last_seen, ?),
-              last_seen = COALESCE(last_seen, ?)
-            WHERE broadcast_id = ?
-          `).bind(
-            now,
-            now,
-            broadcast.id
-          ).run();
-          await env.TRANSLATIONS_DB.prepare(`
-            UPDATE broadcast_sessions
-            SET
-              ended_at = ?,
-              auto_end_reason = ?
-            WHERE id = ?
-          `).bind(
-            now,
-            stopReason === "manual"
-              ? null
-              : stopReason,
-            broadcast.id
-          ).run();
-
-
-          await env.TRANSLATIONS_DB.prepare(`
-            UPDATE broadcast_transcripts
-            SET expires_at = ?
-            WHERE broadcast_id = ?
-          `)
-          .bind(
-            now +
-              (90 * 24 * 60 * 60 * 1000),
-            broadcast.id
-          )
-          .run();
+        const active = await env.TRANSLATIONS_DB.prepare(`
+          SELECT room, started_at, organization_id FROM active_broadcasts WHERE room = ?
+        `).bind(room).first();
+        if (active?.organization_id != null && Number(active.organization_id) !== Number(owned.organization.id)) {
+          return jsonResponse({ success: false, code: "BROADCAST_NOT_AUTHORIZED", error: "Broadcast ownership changed." }, 403);
         }
-        if (broadcast) {
-
-  const durationMs =
-    Math.max(
-      0,
-      now -
-      Number(broadcast.started_at || now)
-    );
-
-  const usedMinutes =
-    Math.max(
-      1,
-      Math.ceil(
-        durationMs / 60000
-      )
-    );
-
-  await env.TRANSLATIONS_DB.prepare(`
-    UPDATE organizations
-    SET
-      used_minutes =
-        used_minutes + ?,
-      updated_at = ?
-    WHERE clerk_user_id = ?
-  `)
-  .bind(
-    usedMinutes,
-    now,
-    auth.clerkUserId
-  )
-  .run();
-}
-        await env.TRANSLATIONS_DB.prepare(
-          `
-          DELETE FROM active_broadcasts
-          WHERE room = ?
-          `
-        ).bind(room).run();
+        const broadcast = active ? await env.TRANSLATIONS_DB.prepare(`
+          SELECT id, room, started_at FROM broadcast_sessions
+          WHERE room = ? AND started_at = ? AND ended_at IS NULL
+          ORDER BY started_at DESC LIMIT 1
+        `).bind(room, active.started_at).first() : null;
+        const closed = broadcast ? await closeBroadcastLedger(
+          env, broadcast, owned.organization, stopReason, now, 90 * 24 * 60 * 60 * 1000
+        ) : false;
+        if (active) {
+          await env.TRANSLATIONS_DB.prepare(`
+            DELETE FROM active_broadcasts WHERE room = ? AND started_at = ?
+          `).bind(room, active.started_at).run();
+        }
 
         const watchdogId =
           env.LIVEBRIDGE_ROOMS.idFromName(
@@ -24636,7 +24404,7 @@ const now =
           );
 
         if (
-          broadcast &&
+          closed &&
           ["no_audio", "page_exit", "time_limit", "broadcaster_disconnected"]
             .includes(stopReason)
         ) {

@@ -1475,6 +1475,31 @@ let messagesSentCount = 0;
 let usageWarningShown = new Set();
 let broadcastStartingRemainingMinutes = null;
 let endingForTimeLimit = false;
+let lbBroadcastCutoffTimer = null;
+let lbBroadcastCutoffLocalAt = null;
+function lbUpdateBroadcastCutoff(data) {
+  if (!Object.prototype.hasOwnProperty.call(data || {}, "cutoffAt")) return;
+  if (lbBroadcastCutoffTimer !== null) clearTimeout(lbBroadcastCutoffTimer);
+  lbBroadcastCutoffTimer = null;
+  const { cutoffAt, serverNow } = data;
+  lbBroadcastCutoffLocalAt = cutoffAt == null ? null :
+    Date.now() + Math.max(0, Number(cutoffAt) - Number(serverNow || Date.now()));
+  if (lbBroadcastCutoffLocalAt !== null) {
+    lbBroadcastCutoffTimer = setTimeout(lbEnforceBroadcastCutoff,
+      Math.min(2147483647, Math.max(0, lbBroadcastCutoffLocalAt - Date.now())));
+  }
+}
+function lbEnforceBroadcastCutoff() {
+  if (!broadcasting || lbBroadcastCutoffLocalAt === null) return false;
+  const waitMs = lbBroadcastCutoffLocalAt - Date.now();
+  if (waitMs > 0) {
+    if (lbBroadcastCutoffTimer !== null) clearTimeout(lbBroadcastCutoffTimer);
+    lbBroadcastCutoffTimer = setTimeout(lbEnforceBroadcastCutoff, Math.min(2147483647, waitMs));
+    return false;
+  }
+  void endBroadcastForTimeLimit();
+  return true;
+}
 
 /* v1.0.7 broadcaster safety */
 let noAudioTimeoutMinutes = 30;
@@ -3761,7 +3786,7 @@ async function checkStartingBroadcastTime(){
 }
 
 
-async function endBroadcastForTimeLimit(){
+async function endBroadcastForTimeLimit(reason = "time_limit"){
 
   if(
     endingForTimeLimit ||
@@ -3774,9 +3799,7 @@ async function endBroadcastForTimeLimit(){
     true;
 
 
-  await stopRealtimeTranscription(
-    true
-  );
+  await stopRealtimeTranscription(false);
 
 
   broadcasting =
@@ -3809,7 +3832,7 @@ async function endBroadcastForTimeLimit(){
   stopAudioSafetyMonitoring();
 
 
-  await releaseBroadcastRoom("time_limit");
+  try { await releaseBroadcastRoom(reason); } catch (error) { console.error("Broadcast close was not confirmed:", error); }
 
 
   document.getElementById(
@@ -3852,12 +3875,18 @@ async function endBroadcastForTimeLimit(){
     "NOT BROADCASTING";
 
 
+  if (reason === "no_audio") {
+    showLiveBridgeAccountNotice("Broadcast ended automatically because no meaningful audio was detected.");
+    endingForTimeLimit = false;
+    return;
+  }
+
   await showUsageWarningModal({
     title:
       "Broadcast time used",
 
     message:
-      "Your broadcast has ended because your available LiveBridge broadcast time reached zero. Top up your account or upgrade your plan to continue broadcasting.",
+      "Your broadcast has ended because the one-hour grace period is over. Top up your account or upgrade your plan to continue broadcasting.",
 
     allowContinue:
       false,
@@ -3876,6 +3905,17 @@ function maybeShowRemainingTimeWarning(
   remainingSeconds
 ){
 
+  if (remainingSeconds <= 0 && !usageWarningShown.has(0)) {
+    usageWarningShown.add(0);
+    void showUsageWarningModal({
+      title: "Broadcast grace period started",
+      message: "Your included time is used up. This broadcast will end after one additional hour unless you top up.",
+      allowContinue: false,
+      topUpLabel: "Top Up / Upgrade"
+    });
+    return;
+  }
+  if (remainingSeconds <= 0) return;
   const thresholds =
     [30,20,10,5];
 
@@ -3905,7 +3945,7 @@ function maybeShowRemainingTimeWarning(
         message:
           "You have approximately " +
           minutes +
-          " minutes of LiveBridge broadcast time remaining. If your allowance reaches zero during this broadcast, the broadcast will continue until you end it normally. You will need additional time or your next reset before starting another broadcast.",
+          " minutes of LiveBridge broadcast time remaining. If your allowance reaches zero, the current broadcast can continue for up to one hour. Add more time before the grace period ends to avoid interruption.",
 
         allowContinue:
           false
@@ -4174,6 +4214,7 @@ async function toggleBroadcast() {
 
       startRoomStatusPolling();
 
+      lbUpdateBroadcastCutoff(roomData);
       startAudioSafetyMonitoring();
 
       await startRealtimeTranscription();
@@ -4351,7 +4392,10 @@ async function lbSendBroadcastHeartbeat(){
         response=await fetch(WORKER_URL+"/broadcast-heartbeat",{
           method:"POST",
           headers:{"Content-Type":"application/json","Authorization":"Bearer "+token},
-          body:JSON.stringify({room:ROOM_ID})
+          body:JSON.stringify({
+            room: ROOM_ID,
+            ...(lastMeaningfulAudioAt ? { audioIdleMs: Math.max(0, Date.now() - lastMeaningfulAudioAt) } : {})
+          })
         });
         try{data=await response.json();}catch{}
       }catch(error){
@@ -4362,6 +4406,8 @@ async function lbSendBroadcastHeartbeat(){
         return;
       }
       if(response.ok&&data.success){
+        lbUpdateBroadcastCutoff(data);
+        if (lbEnforceBroadcastCutoff()) return;
         if(data.remainingSeconds!=null)
           maybeShowRemainingTimeWarning(Number(data.remainingSeconds));
         const audioTrack=mediaStream?.getAudioTracks?.()[0];
@@ -4380,8 +4426,11 @@ async function lbSendBroadcastHeartbeat(){
         lbReportHealthIssue("connection","LiveBridge account is inactive; broadcast stopped.");
         await endBroadcastForTimeLimit();return;
       }
+      if(data.code==="BROADCAST_NO_AUDIO"){
+        await endBroadcastForTimeLimit("no_audio");return;
+      }
       if(data.code==="BROADCAST_TIME_EXHAUSTED"){
-        maybeShowRemainingTimeWarning(0);return;
+        await endBroadcastForTimeLimit();return;
       }
       if(data.code==="BROADCAST_NOT_ACTIVE"){
         // A local button state is not evidence of a live server session.
@@ -4885,8 +4934,10 @@ function startAudioSafetyMonitoring() {
             );
 
           if (
-            rms >=
-            AUDIO_ACTIVITY_THRESHOLD
+            audioSafetyContext.state === "running" &&
+            !window.__liveBridgeMicMuted &&
+            mediaStream?.getAudioTracks?.().some(track => track.readyState === "live" && track.enabled && !track.muted) &&
+            rms >= AUDIO_ACTIVITY_THRESHOLD
           ) {
             lastMeaningfulAudioAt =
               Date.now();
@@ -5080,12 +5131,14 @@ function renderAudioSafetyStatus(
 
   if (!broadcasting) {
     status.textContent =
-      "Reliability mode • automatic no-audio ending is temporarily disabled.";
+      "No-audio protection is active while broadcasting.";
     return;
   }
 
   status.textContent =
-    "Reliability mode • transcription remains active continuously while broadcasting.";
+    noAudioTimeoutMinutes > 0
+      ? "Broadcast ends automatically after " + noAudioTimeoutMinutes + " minutes without meaningful audio."
+      : "Automatic no-audio ending is disabled for this account.";
 }
 
 
@@ -5211,15 +5264,7 @@ async function toggleBroadcasterVoiceIsolation() {
 
 
 async function endBroadcastForNoAudio() {
-
-  /*
-    v1.0.11 HOTFIX:
-    Automatic no-audio ending is temporarily disabled while the RMS detector
-    is reworked. Manual End Broadcast, scheduling, and account-limit ending
-    continue to work normally.
-  */
-  audioSafetyAutoEnding = false;
-  return;
+  await endBroadcastForTimeLimit("no_audio");
 }
 
 
@@ -5779,6 +5824,7 @@ function flushCompletedRealtimeTranscripts() {
 
 
 async function startRealtimeTranscription() {
+  if (lbEnforceBroadcastCutoff()) throw new Error("The one-hour broadcast grace period has ended.");
 
   await stopRealtimeTranscription(
     false
@@ -7135,6 +7181,7 @@ function startBroadcastTimer() {
 
 
 function stopBroadcastTimer() {
+  lbUpdateBroadcastCutoff({ cutoffAt: null });
 
   clearInterval(
     broadcastTimer
