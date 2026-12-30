@@ -4935,7 +4935,7 @@ function renderOrganizations(list){
           </div>
 
           <div>
-            ${hoursFromMinutes(item.remainingMinutes)}
+            ${item.unlimitedBroadcast ? "Unlimited" : hoursFromMinutes(item.remainingMinutes)}
           </div>
 
           <div>
@@ -5686,12 +5686,9 @@ async function openOrganization(id){
   document.getElementById(
     "detailIncludedHours"
   ).textContent =
-    cachedAccount
-      ? hoursFromMinutes(
-          cachedAccount
-            .includedMinutes
-        )
-      : "—";
+    cachedAccount?.unlimitedBroadcast
+      ? "Unlimited"
+      : cachedAccount ? hoursFromMinutes(cachedAccount.includedMinutes) : "—";
 
   document.getElementById(
     "detailUsedHours"
@@ -5706,12 +5703,9 @@ async function openOrganization(id){
   document.getElementById(
     "detailRemainingHours"
   ).textContent =
-    cachedAccount
-      ? hoursFromMinutes(
-          cachedAccount
-            .remainingMinutes
-        )
-      : "—";
+    cachedAccount?.unlimitedBroadcast
+      ? "Unlimited"
+      : cachedAccount ? hoursFromMinutes(cachedAccount.remainingMinutes) : "—";
 
   document.getElementById(
     "detailViewerLimit"
@@ -5867,9 +5861,7 @@ async function openOrganization(id){
   document.getElementById(
     "detailIncludedHours"
   ).textContent =
-    hoursFromMinutes(
-      account.includedMinutes
-    );
+    account.unlimitedBroadcast ? "Unlimited" : hoursFromMinutes(account.includedMinutes);
 
   document.getElementById(
     "detailUsedHours"
@@ -5881,9 +5873,7 @@ async function openOrganization(id){
   document.getElementById(
     "detailRemainingHours"
   ).textContent =
-    hoursFromMinutes(
-      account.remainingMinutes
-    );
+    account.unlimitedBroadcast ? "Unlimited" : hoursFromMinutes(account.remainingMinutes);
 
   document.getElementById(
     "detailViewerLimit"
@@ -5924,7 +5914,7 @@ async function openOrganization(id){
   document.getElementById(
     "detailBilling"
   ).textContent =
-    account.billingStatus;
+    account.permanentAccess ? "No expiry" : account.billingStatus;
 
 
   document.getElementById(

@@ -1281,7 +1281,7 @@ function getBroadcastSilenceDeadline(organization, active) {
 
 
 async function getBroadcastAllowance(env, organization, active, now = Date.now()) {
-  if (!organization || await isGiftedMinistry(env, Number(organization.id))) {
+  if (!organization || await hasUnlimitedBroadcastTime(env, organization)) {
     return { remainingSeconds: null, cutoffAt: null };
   }
   const seconds = 60 * (
@@ -2565,9 +2565,29 @@ plan synchronization and monthly usage reset.
 =======================================================
 */
 
+// Only grants issued by a database migration override subscription-based access.
+// Ownership, account suspension, audio safety and viewer limits are independent.
+function hasPermanentBroadcastAccess(row) {
+  return row?.broadcast_access_grant === "permanent" ||
+    row?.broadcast_access_grant === "permanent_unlimited";
+}
+
+// Journal test notifications, but never let them replace a local grant's
+// plan, usage balance or broadcasting rights. Leave live billing intact.
+function hasLocalTestSubscriptionGrant(registration) {
+  return hasPermanentBroadcastAccess(registration) &&
+    String(registration.checkout_session_id || "").startsWith("cs_test_");
+}
+
+async function hasUnlimitedBroadcastTime(env, row) {
+  return row?.broadcast_access_grant === "permanent_unlimited" ||
+    (await isGiftedMinistry(env, Number(row?.id)));
+}
+
 function isBillingAccessActive(
   organization
 ) {
+  if (hasPermanentBroadcastAccess(organization)) return true;
 
   const status =
     String(
@@ -2924,7 +2944,8 @@ async function findStripeRegistration(
       SELECT
         sr.*,
         o.plan_code AS organization_plan_code,
-        o.billing_status AS organization_billing_status
+        o.billing_status AS organization_billing_status,
+        o.broadcast_access_grant AS broadcast_access_grant
       FROM stripe_registrations sr
       LEFT JOIN organizations o
         ON o.id = sr.organization_id
@@ -3018,6 +3039,11 @@ async function applyStripeSubscriptionToOrganization(
     return {
       matched: false
     };
+  }
+
+  if (hasLocalTestSubscriptionGrant(registration)) {
+    return { matched: true, ignored: true, organizationId: Number(registration.organization_id),
+      reason: "local_broadcast_grant" };
   }
 
   const firstItem =
@@ -3192,6 +3218,11 @@ async function applyStripeInvoiceStatus(
     return {
       matched: false
     };
+  }
+
+  if (hasLocalTestSubscriptionGrant(registration)) {
+    return { matched: true, ignored: true, organizationId: Number(registration.organization_id),
+      reason: "local_broadcast_grant" };
   }
 
   const now =
@@ -4399,6 +4430,8 @@ function buildOrganizationAccount(
     accountStatus:
       row.account_status,
 
+    permanentAccess: hasPermanentBroadcastAccess(row),
+    unlimitedBroadcast: row.broadcast_access_grant === "permanent_unlimited",
     billingStatus:
       row.billing_status,
 
@@ -8213,6 +8246,7 @@ var LiveBridgeRoom = class {
         await this.env.TRANSLATIONS_DB.prepare(`
           SELECT
             account_status,
+            broadcast_access_grant,
             billing_status,
             plan_code,
             scripture_enabled,
@@ -8882,6 +8916,7 @@ var LiveBridgeRoom = class {
           room_name,
           last_subroom,
           account_status,
+          broadcast_access_grant,
           billing_status,
           plan_code,
           scripture_enabled,
@@ -21610,7 +21645,7 @@ if (
         row
       );
     account.unlimitedBroadcast =
-      await isGiftedMinistry(env, Number(row.id));
+      await hasUnlimitedBroadcastTime(env, row);
 
     const usageResetRow =
       await env.TRANSLATIONS_DB.prepare(`
@@ -21629,7 +21664,7 @@ if (
       )
       .first();
 
-    account.broadcastUsageResetAt =
+    account.broadcastUsageResetAt = account.unlimitedBroadcast ? 0 :
       Math.max(
         0,
         Number(
@@ -21892,6 +21927,7 @@ const organization =
       viewer_limit,
       viewer_override,
       account_status,
+      broadcast_access_grant,
       billing_status
     FROM organizations
     WHERE room_name = ?
@@ -23850,8 +23886,8 @@ return jsonResponse({
 
         const organization =
           ownedRoom.organization;
-        const ministryGift = organization
-          ? await isGiftedMinistry(env, Number(organization.id))
+        const unlimitedTime = organization
+          ? await hasUnlimitedBroadcastTime(env, organization)
           : false;
 
 
@@ -23921,7 +23957,7 @@ if (organization) {
 
 
   if (
-    !ministryGift && remainingMinutes <= 0
+    !unlimitedTime && remainingMinutes <= 0
   ) {
 
     return jsonResponse(
@@ -24069,9 +24105,9 @@ const now =
           success: true,
           room,
           broadcastId,
-          remainingMinutes: ministryGift ? null : startRemainingMinutes,
-          unlimited: ministryGift,
-          cutoffAt: ministryGift ? null : now + startRemainingMinutes * 60000 + BROADCAST_OVERRUN_MS,
+          remainingMinutes: unlimitedTime ? null : startRemainingMinutes,
+          unlimited: unlimitedTime,
+          cutoffAt: unlimitedTime ? null : now + startRemainingMinutes * 60000 + BROADCAST_OVERRUN_MS,
           serverNow: now
         });
       } catch (error) {
@@ -24397,7 +24433,8 @@ const now =
             owned.organization
           );
 
-        const broadcastUsageResetAt =
+        const unlimitedTime = await hasUnlimitedBroadcastTime(env, updatedOrganizationRow || owned.organization);
+        const broadcastUsageResetAt = unlimitedTime ? 0 :
           await getBroadcastUsageResetAt(
             env,
             owned.organization.id
@@ -24442,7 +24479,7 @@ const now =
               updatedAccount.usedMinutes,
 
             remainingMinutes:
-              (await isGiftedMinistry(env, Number(updatedAccount.id)))
+              unlimitedTime
                 ? null : updatedAccount.remainingMinutes,
 
             viewerLimit:

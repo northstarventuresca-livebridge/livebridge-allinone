@@ -4173,7 +4173,8 @@ function renderPlanSummary(){
 
   const viewerLimit =
     Number(
-      account.viewerLimit ||
+      account.effectiveViewerLimit ??
+      account.viewerLimit ??
       0
     );
 
@@ -4224,7 +4225,7 @@ function renderPlanSummary(){
 
   if(minutesEl){
     minutesEl.textContent =
-      hoursText;
+      account.unlimitedBroadcast ? "Unlimited" : hoursText;
   }
 
   if(viewersEl){
@@ -4234,9 +4235,9 @@ function renderPlanSummary(){
   }
 
   if(badgeEl){
-    badgeEl.textContent =
-      planName +
-      " Plan";
+    badgeEl.textContent = account.permanentAccess
+      ? "No expiry"
+      : planName + " Plan";
   }
 
   if(descEl){
